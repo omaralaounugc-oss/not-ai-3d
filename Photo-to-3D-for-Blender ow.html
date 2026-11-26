@@ -104,6 +104,7 @@ button.sec{background:transparent;color:var(--ink);border:1px solid var(--line);
         <option value="carve" selected>Multi-view carve: uses ALL angles, closest to the photo (smartest)</option>
         <option value="voxel">Cubes: flat faces and sharp corners (recommended)</option>
         <option value="smooth">Smooth surface (old method)</option>
+        <option value="clean">Clean method (new): smooth like the old method but cleaner, no blocks, best for big projects</option>
       </select>
       <label class="s">Voxels in height (0 = find automatically) <b id="v_vox"></b></label>
       <input id="vox" type="range" min="0" max="80" value="0">
@@ -114,7 +115,7 @@ button.sec{background:transparent;color:var(--ink);border:1px solid var(--line);
         <button class="chip" data-p="smooth">Smooth</button>
       </div>
       <label class="s">Resolution (mesh density) <b id="v_res"></b></label>
-      <input id="res" type="range" min="40" max="140" value="80">
+      <input id="res" type="range" min="40" max="160" value="80">
       <label class="s">Edge smoothness: lower = sharp edges, higher = softer <b id="v_ang"></b></label>
       <input id="ang" type="range" min="10" max="90" value="30">
       <label class="s">Smooth the whole shape (0 = off) <b id="v_sm"></b></label>
@@ -326,9 +327,58 @@ function labelBlobs(px,W,H,sat,bgm){
   }
   comps.sort(function(a,b){return b.a-a.a});
   var big=comps.length?comps[0].a:0;
-  comps=comps.filter(function(c){return c.a>n*0.0025&&c.a>big*0.12}).slice(0,24);
+  var keepC=comps.filter(function(c){return c.a>n*0.0025&&c.a>big*0.12}).slice(0,24),rm={},nrm=0;
+  /* small separate pieces (a wing, a floating hand, a antenna) that sit inside the box of a bigger picture belong to it */
+  comps.forEach(function(c){
+    if(keepC.indexOf(c)>=0||c.a<12)return;
+    var cx=(c.x0+c.x1)/2,cy=(c.y0+c.y1)/2,bd=null;
+    keepC.forEach(function(d){var mx=(d.x1-d.x0)*0.07+4,my=(d.y1-d.y0)*0.07+4;
+      if(c.a<d.a&&cx>=d.x0-mx&&cx<=d.x1+mx&&cy>=d.y0-my&&cy<=d.y1+my&&(!bd||d.a>bd.a))bd=d});
+    if(bd){rm[c.id]=bd.id;nrm++;bd.a+=c.a;bd.x0=Math.min(bd.x0,c.x0);bd.x1=Math.max(bd.x1,c.x1);bd.y0=Math.min(bd.y0,c.y0);bd.y1=Math.max(bd.y1,c.y1)}});
+  if(nrm){for(i=0;i<n;i++){var lv=lab[i];if(lv&&rm[lv])lab[i]=rm[lv]}}
+  comps=keepC;
   comps.forEach(function(c){c.w=c.x1-c.x0+1;c.h=c.y1-c.y0+1;c.asp=c.w/c.h});
   return {lab:lab,comps:comps,pal:pal};
+}
+/* two pictures that touch (a spike, a tail, a foot) end up as ONE blob: cut such a blob apart by shrinking it until it falls into pieces, then grow the pieces back */
+function splitMerged(L,W,H){
+  var comps=L.comps,lab=L.lab;if(comps.length<3)return;
+  var hs=comps.map(function(c){return c.h}).sort(function(a,b){return a-b}),med=hs[hs.length>>1],maxId=0;
+  comps.forEach(function(c){if(c.id>maxId)maxId=c.id});
+  var add=[];
+  comps.slice().forEach(function(c){
+    if(!(c.h>med*1.7&&c.w*c.h<W*H*0.6))return;
+    var w=c.w,h=c.h,m=maskOf({W:W,lab:lab},c),radii=[2,3,4,6,8,11,15,20],ri,x,y,seeds=null;
+    for(ri=0;ri<radii.length&&!seeds;ri++){
+      var r=radii[ri],t=new Uint8Array(w*h),e=new Uint8Array(w*h);
+      for(y=0;y<h;y++){var run=0;for(x=0;x<w;x++){run=m[y*w+x]?run+1:0;t[y*w+x]=0;if(run>=2*r+1)t[y*w+x-r]=1}}
+      for(x=0;x<w;x++){var run2=0;for(y=0;y<h;y++){run2=t[y*w+x]?run2+1:0;if(run2>=2*r+1)e[(y-r)*w+x]=1}}
+      var cl=new Int32Array(w*h),n=0,sizes=[],q=[];
+      for(var s0=0;s0<w*h;s0++){if(!e[s0]||cl[s0])continue;n++;var qh=0,cnt=0;q.length=0;q.push(s0);cl[s0]=n;
+        while(qh<q.length){var p=q[qh++],px_=p%w;cnt++;
+          if(px_>0&&e[p-1]&&!cl[p-1]){cl[p-1]=n;q.push(p-1)}if(px_<w-1&&e[p+1]&&!cl[p+1]){cl[p+1]=n;q.push(p+1)}
+          if(p>=w&&e[p-w]&&!cl[p-w]){cl[p-w]=n;q.push(p-w)}if(p<w*h-w&&e[p+w]&&!cl[p+w]){cl[p+w]=n;q.push(p+w)}}
+        sizes.push(cnt)}
+      var keep=[];sizes.forEach(function(sz,i){if(sz>=Math.max(80,c.a*0.04))keep.push(i+1)});
+      if(keep.length>=2)seeds={cl:cl,keep:keep}
+    }
+    if(!seeds)return;
+    /* grow the pieces back over the whole blob */
+    var ids={},q2=[],asg=new Int32Array(w*h);
+    seeds.keep.forEach(function(k,i){ids[k]=i===0?c.id:++maxId});
+    for(var i2=0;i2<w*h;i2++){var k2=seeds.cl[i2];if(k2&&ids[k2]){asg[i2]=ids[k2];q2.push(i2)}}
+    var qh2=0;
+    while(qh2<q2.length){var p2=q2[qh2++],px2=p2%w,a=asg[p2];
+      if(px2>0&&m[p2-1]&&!asg[p2-1]){asg[p2-1]=a;q2.push(p2-1)}if(px2<w-1&&m[p2+1]&&!asg[p2+1]){asg[p2+1]=a;q2.push(p2+1)}
+      if(p2>=w&&m[p2-w]&&!asg[p2-w]){asg[p2-w]=a;q2.push(p2-w)}if(p2<w*h-w&&m[p2+w]&&!asg[p2+w]){asg[p2+w]=a;q2.push(p2+w)}}
+    var nc={};
+    for(y=0;y<h;y++)for(x=0;x<w;x++){var a2=asg[y*w+x];if(!a2)continue;lab[(c.y0+y)*W+c.x0+x]=a2;
+      var o=nc[a2]||(nc[a2]={id:a2,a:0,x0:W,y0:H,x1:0,y1:0}),gx=c.x0+x,gy=c.y0+y;o.a++;if(gx<o.x0)o.x0=gx;if(gx>o.x1)o.x1=gx;if(gy<o.y0)o.y0=gy;if(gy>o.y1)o.y1=gy}
+    comps.splice(comps.indexOf(c),1);
+    for(var kk in nc){var o2=nc[kk];if(o2.a>W*H*0.0025){o2.w=o2.x1-o2.x0+1;o2.h=o2.y1-o2.y0+1;o2.asp=o2.w/o2.h;add.push(o2)}}
+  });
+  add.forEach(function(c){comps.push(c)});
+  comps.sort(function(a,b){return b.a-a.a});
 }
 function maskOf(S,c){
   var w=c.w,h=c.h,m=new Uint8Array(w*h),x,y;
@@ -399,15 +449,93 @@ function pairMatch(S,a,b){
   return Math.max(iou(mA,mB,gw,gh,true,false),iou(mA,mB,gw,gh,false,false));
 }
 var ROLES=['front','rear','side','top','bottom','angled','ignore'];
-/* guess what kind of subject the sheet shows */
-function guessSubject(S){
-  var cs=S.views,wide=cs.filter(function(c){return c.asp>=1.5&&c.symH<0.9&&c.symV<0.9}),tall=cs.filter(function(c){return c.asp<0.85});
-  if(wide.length&&tall.length<cs.length*0.5){
-    var best=wide.slice().sort(function(a,b){return b.asp-a.asp})[0];
-    return best.flat<0.06?{key:'car',why:'wide side views standing on a ground line'}:{key:'aircraft',why:'wide side views that do not stand on a ground line'};
+/* guess what kind of subject the sheet shows: every view votes (legs, wheels, head size, skin, shape), the votes are added up */
+function viewFeat(S,c){
+  var m=maskOf(S,c),w=c.w,h=c.h,x,y,f={};
+  function runsAt(y0,y1){var cnt=[],gap=Math.max(2,w*0.015),minw=Math.max(2,w*0.02);
+    for(y=Math.floor(y0*h);y<Math.min(h,Math.ceil(y1*h));y+=2){var r=0,run=0,g=gap+1;
+      for(x=0;x<w;x++){if(m[y*w+x]){if(g>gap&&true){run=0}run++;if(run===minw)r++;g=0}else g++}
+      cnt.push(r)}
+    cnt.sort(function(p,q){return p-q});return cnt.length?cnt[cnt.length>>1]:0}
+  f.runs=runsAt(0.88,0.97);
+  /* wheels: dark round blobs in the lower half */
+  var dk=new Uint8Array(w*h),y2=Math.floor(h*0.5),seen=new Uint8Array(w*h),wheels=0,q=[];
+  for(y=y2;y<h;y++)for(x=0;x<w;x++){if(!m[y*w+x])continue;var p=((c.y0+y)*S.W+c.x0+x)*4;if(Math.max(S.px[p],S.px[p+1],S.px[p+2])<85)dk[y*w+x]=1}
+  var darkBottom=0,nb=0;
+  for(y=Math.floor(h*0.78);y<h;y++)for(x=0;x<w;x++)if(m[y*w+x]){nb++;if(dk[y*w+x])darkBottom++}
+  f.darkBand=nb?darkBottom/nb:0;
+  for(var s0=0;s0<w*h;s0++){
+    if(!dk[s0]||seen[s0])continue;
+    var qh=0,x0=w,x1=0,yy0=h,yy1=0,cnt=0;q.length=0;q.push(s0);seen[s0]=1;
+    while(qh<q.length){var pp=q[qh++],px_=pp%w,py=(pp/w)|0;cnt++;if(px_<x0)x0=px_;if(px_>x1)x1=px_;if(py<yy0)yy0=py;if(py>yy1)yy1=py;
+      var nn=[px_>0?pp-1:-1,px_<w-1?pp+1:-1,py>0?pp-w:-1,py<h-1?pp+w:-1];
+      for(var k=0;k<4;k++){var t=nn[k];if(t>=0&&dk[t]&&!seen[t]){seen[t]=1;q.push(t)}}}
+    var bw=x1-x0+1,bh=yy1-yy0+1;
+    if(bh>=h*0.14&&bw>=h*0.14&&bw/bh>0.7&&bw/bh<1.45&&cnt/(bw*bh)>0.6)wheels++;
   }
-  if(tall.length>=2&&tall.length>=cs.length*0.5)return {key:'person',why:'tall views side by side, like a character sheet'};
-  return {key:'other',why:'no clear vehicle or character layout'};
+  f.wheels=wheels;
+  /* head size, shoulders, skin (upright figures) */
+  var hw=0,sw=0,skin=0,tot=0,grey=0,ntot=0;
+  function widthAt(yy){var l=w,r=-1;for(var xx=0;xx<w;xx++)if(m[yy*w+xx]){if(xx<l)l=xx;r=xx}return r<0?0:r-l+1}
+  for(y=0;y<Math.floor(h*0.14);y+=2){var ww=widthAt(y);if(ww>hw)hw=ww}
+  for(y=Math.floor(h*0.14);y<Math.floor(h*0.3);y+=2){var w2=widthAt(y);if(w2>sw)sw=w2}
+  for(y=0;y<h;y+=2)for(x=0;x<w;x+=2){if(!m[y*w+x])continue;var o=((c.y0+y)*S.W+c.x0+x)*4,r=S.px[o],g=S.px[o+1],b=S.px[o+2];ntot++;
+    if(Math.max(r,g,b)-Math.min(r,g,b)<30)grey++;
+    if(y<h*0.2){tot++;if(r>120&&r>g&&g>b&&r-b>30&&r-b<130&&g>70)skin++}}
+  f.heads=hw?h/hw:0;f.shoulder=hw?sw/hw:1;f.skin=tot?skin/tot:0;f.grey=ntot?grey/ntot:0;
+  return f;
+}
+function guessSheet(S,figs){
+  /* a row of full-height standing figures: only the proportions matter (colour tells nothing: shading, armour and clothes fool any skin / grey rule) */
+  var hv=0,lw=0,sh=0,n=0;
+  figs.forEach(function(c){
+    var m=maskOf(S,c),w=c.w,h=c.h,l=w,r=-1,x,y;
+    for(y=Math.floor(h*0.62);y<Math.floor(h*0.82);y++)for(x=0;x<w;x++)if(m[y*w+x]){if(x<l)l=x;if(x>r)r=x}
+    var f=viewFeat(S,c);hv+=f.heads;lw+=r<0?0:(r-l+1)/h;sh+=f.shoulder;n++});
+  hv/=n;lw/=n;sh/=n;
+  var human=0,beast=0,why=[];
+  if(hv>=6.6){human+=2;why.push('small head: about 1/'+hv.toFixed(1)+' of the height')}else if(hv<5.6){beast+=2;why.push('big head: about 1/'+hv.toFixed(1)+' of the height')}
+  if(lw<0.4){human+=1.5;why.push('legs stay narrow (no tail)')}else if(lw>0.5){beast+=2;why.push('wide lower body: a tail sticks out')}
+  var key=beast>human?'animal':(human>0?'person':'other'),tot=human+beast||1;
+  return {key:key,why:why.join(', ')||'sheet proportions',conf:Math.max(human,beast)/tot,top:[{key:'person',share:Math.round(human/tot*100)},{key:'animal',share:Math.round(beast/tot*100)}]};
+}
+function guessSubject(S){
+  var figs=figureRow(S.views);
+  if(figs.length>=3){var gs=guessSheet(S,figs);if(gs.key!=='other')return gs}
+  var cs=S.views.filter(function(c){return c.a>0}),sc={},why={},tw=0,i;
+  function add(k,v,r){sc[k]=(sc[k]||0)+v;if(r&&(!why[k]||v>why[k][0]))why[k]=[v,r]}
+  cs.forEach(function(c){
+    var f=viewFeat(S,c);c.f=f;
+    var wgt=Math.sqrt(c.a),sym=c.symH>=0.9,wide=c.asp>=1.15,tall=c.asp<0.8;tw+=wgt;
+    var v={};function A(k,x,r){v[k]=(v[k]||0)+x;if(r)v['r_'+k]=r}
+    if(f.wheels>=2&&c.asp>=1.25){
+      if(c.fill<0.3&&c.asp<2.3)A('bike',3,'two round wheels with an open frame');
+      else if(c.asp>2.3)A('truck',2.5,'long body on '+f.wheels+' wheels');
+      else A('car',3,f.wheels+' round dark wheels');
+      if(f.wheels>=2)A('car',0.5);
+    }else if(wide&&!sym){
+      if(c.asp>=3.2)A('weapon',2,'very long thin shape');
+      if(f.runs>=2)A('animal',3,'wide body standing on '+f.runs+'+ legs');
+      else if(f.darkBand>0.45)A('tank',2.5,'dark track band along the bottom');
+      else if(c.flat>=0.06)A(c.asp>2.2?'boat':'aircraft',1.8,'wide shape that does not stand on the ground');
+      else A(f.runs<=1&&c.asp>1.8?'car':'animal',1.2,'wide body on the ground');
+    }else if(tall){
+      if(c.fill>0.7&&f.runs<=1&&c.symH>0.85)A('building',3,'tall rectangular block');
+      else{
+        if(f.heads>=4.8&&f.heads<=10&&f.runs<=2){A('person',2,'head is about 1/'+f.heads.toFixed(1)+' of the height (human proportions)');if(f.shoulder>1.25)A('person',1,'shoulders wider than the head')}
+        else if(f.heads>0&&f.heads<4.8)A('animal',1.6,'big head compared with the body (creature / cartoon proportions)');
+        if(f.skin>0.35)A('person',0.6,'skin colour in the head area');
+        if(!sym&&c.asp>0.5)A('animal',1.4,'tall shape with a tail / bulky back');
+        if(f.grey>0.7&&c.fill>0.5)A('robot',1.6,'grey, bulky and angular');
+        if(f.runs>=3)A('animal',1,'many feet / legs');
+      }
+    }else if(sym){A('person',0.3);A('animal',0.3)}
+    for(var k in v){if(k.charAt(0)!=='r'||k.charAt(1)!=='_')add(k,v[k]*wgt,v['r_'+k])}
+  });
+  var best=null,tot=0;for(var k in sc){tot+=sc[k];if(!best||sc[k]>sc[best])best=k}
+  if(!best||sc[best]<tw*0.3)return {key:'other',why:'no clear vehicle, character or creature features',conf:0,top:[]};
+  var top=Object.keys(sc).sort(function(a,b){return sc[b]-sc[a]}).slice(0,3).map(function(k){return {key:k,share:Math.round(sc[k]/tot*100)}});
+  return {key:best,why:(why[best]?why[best][1]:'shape analysis')+'; confidence '+Math.round(sc[best]/tot*100)+'%',conf:sc[best]/tot,top:top};
 }
 function keepRole(comps,role,max,demote){comps.filter(function(c){return c.role===role}).slice(max).forEach(function(c){c.role=demote})}
 /* decide the role of every blob. angled = the 3/4 views: they are not used for the shape but to check it */
@@ -462,6 +590,16 @@ function readingRows(comps){
   rows.forEach(function(r){r.sort(function(a,b){return (a.x0+a.x1)-(b.x0+b.x1)})});
   return rows;
 }
+/* a character sheet = a row of 3+ full-height upright pictures (front, 3/4 views, back); close-ups and top views are in other rows */
+function figureRow(comps){
+  var best=[];
+  readingRows(comps).forEach(function(r){
+    var hs=r.map(function(c){return c.h}).sort(function(a,b){return a-b}),mh=hs[hs.length>>1];
+    var f=r.filter(function(c){return c.h>=mh*0.8&&c.h<=mh*1.25&&c.asp<1.0&&c.h>=mh*0.5});
+    if(f.length>best.length)best=f;
+  });
+  return best.length>=3?best:[];
+}
 function sheetRoles(S){
   var comps=S.views,N=S.notes0,hmax=0;
   if(comps.length>=12){   /* the usual generated sheet: row 1 = front, 3/4, side, 3/4; row 2 = rear, 3/4, side, 3/4; row 3 = top, bottom, … */
@@ -474,6 +612,14 @@ function sheetRoles(S){
         N.push('Standard sheet layout recognised: front '+fr.id+', rear '+rr.id+', sides '+s1.id+' and '+s2.id+' (match '+Math.round(mt*100)+'%), top '+rows[2][0].id+', bottom '+rows[2][1].id+'.');
         return true}
     }
+  }
+  var fg=figureRow(comps);
+  if(fg.length>=3){   /* front, 3/4 views, back from left to right; no pure side picture: the 3/4 pictures stand in for the sides */
+    comps.forEach(function(c){c.role='angled'});
+    fg[0].role='front';fg[fg.length-1].role='rear';
+    var mids=fg.slice(1,-1).slice(0,2);mids.forEach(function(c){c.role='side'});S.tq=true;
+    N.push('Character sheet recognised: front = view '+fg[0].id+', back = view '+fg[fg.length-1].id+', '+mids.length+' three-quarter view'+(mids.length>1?'s':'')+' (views '+mids.map(function(c){return c.id}).join(' and ')+') used for the depth because there is no pure side picture. Close-ups and top views are only used to check the result.');
+    return true;
   }
   var hmax=0;
   comps.forEach(function(c){c.role='angled';if(c.h>hmax)hmax=c.h});
@@ -528,22 +674,27 @@ function assemble(S){
     var tw=64,th=32,mt=resample(top,maskOf(S,top),tw,th),mb=resample(bot,maskOf(S,bot),tw,th),best=-1;
     [[0,0],[1,0],[0,1],[1,1]].forEach(function(f){var s=iou(mt,mb,tw,th,!!f[0],!!f[1]);if(s>best+0.01){best=s;botFx=!!f[0];botFy=!!f[1]}});
   }
-  return {front:fr,rear:rr,sA:sA,sB:sB,top:top||null,bot:bot||null,opp:opp,topFL:topFL,botFx:botFx,botFy:botFy,notes:N,
+  return {tq:!!S.tq,front:fr,rear:rr,sA:sA,sB:sB,top:top||null,bot:bot||null,opp:opp,topFL:topFL,botFx:botFx,botFy:botFy,notes:N,
     found:vs.length,used:[fr,rr,sA,sB,top,bot].filter(function(c,i,a){return c&&a.indexOf(c)===i}).length,autoFlip:faceLeftA};
 }
 function analyse(px,W,H,sat,bgm,subj){
   var P0=SUBJECTS[subj]||SUBJECTS.auto,bg=resolveBg(px,W,H,bgm,P0.bg);
   var L=labelBlobs(px,W,H,sat,bg);
   if(!L.comps.length)return null;
+  try{splitMerged(L,W,H)}catch(e){}
   var S={W:W,H:H,px:px,lab:L.lab,views:L.comps,V:null,bg:bg,notes0:[]};
   if(L.pal)S.notes0.push('Background removed by colour: '+L.pal.length+' background colour'+(L.pal.length>1?'s':'')+' learned from the picture border.');
   S.views.forEach(function(c){stats(S,c)});
   var P=P0;
-  if(P0.key==='auto'){var g=guessSubject(S);P=SUBJECTS[g.key];S.notes0.push('Detected subject: '+P.label+' ('+g.why+'). Pick it by hand above if this is wrong.')}
+  if(P0.key==='auto'){var g=guessSubject(S);P=SUBJECTS[g.key];S.notes0.push('Detected subject: '+P.label+' ('+g.why+'). Other candidates: '+(g.top||[]).map(function(t){return (SUBJECTS[t.key]||{}).label+' '+t.share+'%'}).join(', ')+'. Pick it by hand above if this is wrong.')}
   CUR=P;S.subject=P.key;
   if(bg!=='white'&&bg!=='smart')S.notes0.push('Background mode: '+bg+'.');
-  if(!autoRoles(S))return null;
-  S.V=assemble(S);return S.V?S:null;
+  var ok=autoRoles(S)&&(S.V=assemble(S));
+  if(!ok&&P0.key==='auto'){   /* the guess gave no usable layout: try the other kind of sheet before giving up */
+    var alt=P.layout==='sheet'?SUBJECTS.car:SUBJECTS.animal;CUR=alt;S.subject=alt.key;S.V=null;
+    if(autoRoles(S)&&(S.V=assemble(S))){P=alt;S.notes0.push('First guess had no usable layout, so '+alt.label+' was used instead.');ok=true}
+  }
+  return ok&&S.V?S:null;
 }
 /* ===== 2. clean masks + signed distance fields ===== */
 /* 1D grey-scale opening: removes bumps that are shorter than k samples but keeps long steps and slopes */
@@ -922,7 +1073,7 @@ function findMirrors(S,mF,fr,mT,tp,W0,Lm,topFL,flipA,sA,size){
 function buildSmooth(S,P){
   var V=S.V,fr=P.swap?V.rear:V.front,rr=P.swap?V.front:V.rear,sA=V.sA,sB=V.sB,tp=V.top,bt=V.bot;
   var two=sB!==sA,flipA=P.flip,flipB=V.opp?!P.flip:P.flip;
-  var Lraw=two?(sA.w/sA.h+sB.w/sB.h)/2:sA.w/sA.h,Lm=Lraw*P.len;
+  var Lraw=two?(sA.w/sA.h+sB.w/sB.h)/2:sA.w/sA.h,Lm=Lraw*(V.tq?0.7:1)*P.len;
   var Wf=(fr.w/fr.h+rr.w/rr.h)/2,W0raw=Wf,useTop=false,topFL=false;
   if(tp){
     var Wt=Lraw*tp.h/tp.w;                       /* width as the top view sees it */
@@ -935,8 +1086,10 @@ function buildSmooth(S,P){
   var vA=sdfView(viewMask(S,sA,0,'side'),P.osm,1/sA.h),vB=two?sdfView(viewMask(S,sB,0,'side'),P.osm,1/sB.h):null;
   var vF=sdfView(mF,P.osm,Math.sqrt(W0/fr.w/fr.h)),vR=sdfView(mR,P.osm,Math.sqrt(W0/rr.w/rr.h));
   var vT=useTop?sdfView(mT,P.osm,Math.sqrt(Lm*W0/tp.w/tp.h)):null;
-  var N=P.res,cs=1/N,pad=3;
-  var nx=Math.ceil(Lm/cs)+2*pad+1,ny=N+2*pad+1,nz=Math.ceil(W0/cs)+2*pad+1;
+  var N=P.res,cs,pad=3,nx,ny,nz,N0=N;
+  /* a big grid eats all the memory ("Array buffer allocation failed"): lower the detail until it fits */
+  for(;;){cs=1/N;nx=Math.ceil(Lm/cs)+2*pad+1;ny=N+2*pad+1;nz=Math.ceil(W0/cs)+2*pad+1;if(nx*ny*nz<=26e6||N<=36)break;N-=3}
+  var capNote=N<N0?'The detail was lowered from '+N0+' to '+N+' so that the picture fits in memory.':'';
   var ox=-Lm/2-pad*cs,oy=-pad*cs,oz=-W0/2-pad*cs,i,j,k;
   var A=new Float32Array(nx*ny),F=new Float32Array(nz*ny),R=new Float32Array(nz*ny),Tp=vT?new Float32Array(nx*nz):null;
   for(j=0;j<ny;j++){var y=oy+j*cs,vs=1-y;
@@ -946,15 +1099,18 @@ function buildSmooth(S,P){
     for(k=0;k<nz;k++){var z=oz+k*cs;F[k+nz*j]=sdS(vF,0.5-z/W0,vs);R[k+nz*j]=sdS(vR,0.5+z/W0,vs)}}
   if(vT)for(k=0;k<nz;k++){var z2=oz+k*cs;
     for(i=0;i<nx;i++){var t3=(ox+i*cs)/Lm+0.5;Tp[i+nx*k]=sdS(vT,topFL?1-t3:t3,topFL?0.5-z2/W0:0.5+z2/W0)}}
-  var f=new Float32Array(nx*ny*nz);
+  var f=new Float32Array(nx*ny*nz),KS=P.clean?(CUR.layout==='sheet'?0.028:0.012):0;
+  function smin(a,b,k){var hh=Math.max(k-Math.abs(a-b),0)/k;return Math.min(a,b)-hh*hh*k*0.25}
   for(k=0;k<nz;k++)for(j=0;j<ny;j++){var fv=F[k+nz*j],rv=R[k+nz*j],m0=fv<rv?fv:rv;
-    for(i=0;i<nx;i++){var a1=A[i+nx*j],m1=a1<m0?a1:m0;if(Tp){var tv=Tp[i+nx*k];if(tv<m1)m1=tv}f[i+nx*(j+ny*k)]=m1}}
+    for(i=0;i<nx;i++){var a1=A[i+nx*j],m1;
+      if(KS>0){m1=smin(a1,m0,KS);if(Tp)m1=smin(m1,Tp[i+nx*k],KS)}else{m1=a1<m0?a1:m0;if(Tp){var tv=Tp[i+nx*k];if(tv<m1)m1=tv}}
+      f[i+nx*(j+ny*k)]=m1}}
   for(i=0;i<P.sm;i++)blur3(f,nx,ny,nz);
   var r=nets(f,nx,ny,nz);
   var pos=new Array(r.P.length);
   for(i=0;i<r.P.length;i+=3){pos[i]=ox+r.P[i]*cs;pos[i+1]=oy+r.P[i+1]*cs;pos[i+2]=oz+r.P[i+2]*cs}
-  var d=dropSmall(pos,r.I,0.003);
-  d.P=relax(d.P,d.I,P.rel,40);
+  var d=dropSmall(pos,r.I,P.clean?0.03:0.003);
+  d.P=relax(d.P,d.I,P.rel,P.clean?55:40);
   var sp=splitNormals(d.P,d.I,P.ang);
   var nv=sp.P.length/3,col=new Float32Array(nv*3),cls=new Uint8Array(nv),body=bodyColor(S,sA);BODYREF=body;BODYBLUE=isBlu(body);
   for(var q=0;q<nv;q++){
@@ -1007,7 +1163,7 @@ function buildSmooth(S,P){
       opos=pp;onor=nn;col=cc;cls=kk;sorted=si;nt+=bx.I.length/3;nv=nv+nm;
     }else mnote='no mirrors found in the pictures';
   }
-  return {pos:opos,nor:onor,col:col,cls:cls,idx:sorted,groups:groups,avg:avgc,tris:nt,dims:{L:Lm,W:W0},fl:flipA,usedTop:useTop,mirrors:mi,
+  return {gridNote:capNote,pos:opos,nor:onor,col:col,cls:cls,idx:sorted,groups:groups,avg:avgc,tris:nt,dims:{L:Lm,W:W0},fl:flipA,usedTop:useTop,mirrors:mi,
     widthNote:(tp&&!useTop)?'top view ignored: its proportions do not match the front view':mnote};
 }
 /* ===== 8. voxel route: the car is built from real cubes, so flat faces and sharp corners come for free ===== */
@@ -1075,7 +1231,7 @@ function medCol(S,c,u0,u1,v0,v1){
 function buildVox(S,P){
   var V=S.V,fr=P.swap?V.rear:V.front,rr=P.swap?V.front:V.rear,sA=V.sA,sB=V.sB,tp=V.top,bt=V.bot;
   var two=sB!==sA,flipA=P.flip,flipB=V.opp?!P.flip:P.flip;
-  var Lraw=two?(sA.w/sA.h+sB.w/sB.h)/2:sA.w/sA.h,Lm=Lraw*P.len;
+  var Lraw=two?(sA.w/sA.h+sB.w/sB.h)/2:sA.w/sA.h,Lm=Lraw*(V.tq?0.7:1)*P.len;
   var Wf=(fr.w/fr.h+rr.w/rr.h)/2,W0raw=Wf,useTop=false,topFL=false;
   if(tp){
     var Wt=Lraw*tp.h/tp.w;
@@ -1299,7 +1455,7 @@ function buildCarve(S,P){
     var c=[Math.cos(ph)*Math.sin(th),Math.sin(ph),Math.cos(ph)*Math.cos(th)],r=[Math.cos(th),0,-Math.sin(th)];
     return{I:I,c:c,r:r,u:cr(c,r),S:Sc,cu:I.cu,cv:I.cv,sxc:sxc,syc:syc,th:th,ph:ph,kind:kind}}
   var iA=info(sA),iB=info(sB),iF0=info(V.front),iR0=info(V.rear);if(!iA||!iB||!iF0||!iR0)return null;
-  var Lm=(iA.bw/iA.bh+(two?iB.bw/iB.bh:iA.bw/iA.bh))/2,Wz=(iF0.bw/iF0.bh+iR0.bw/iR0.bh)/2,ids={};
+  var Lm=(iA.bw/iA.bh+(two?iB.bw/iB.bh:iA.bw/iA.bh))/2*(V.tq?0.7:1),Wz=(iF0.bw/iF0.bh+iR0.bw/iR0.bh)/2,ids={};
   [sA,sB,V.front,V.rear].forEach(function(v){ids[v.id]=1});
   var nHf=P.vox>0?P.vox:64;nHf=Math.max(12,Math.min(110,Math.round(nHf)));
   var tm=P.ctol>0?P.ctol:1,s0=iA.bh;
@@ -1463,6 +1619,10 @@ function buildCarve(S,P){
 function build(S,P){
   if(P.method==='carve'){var rc=null;try{rc=buildCarve(S,P)}catch(e){console.error(e)}if(rc)return rc;P=Object.assign({},P,{method:'voxel'})}
   if(!CUR.mirrors)P=Object.assign({},P,{mir:0,mirs:false});    /* only vehicles have mirrors: for people, animals… the cleaning would cut off arms and ears */
+  if(P.method==='clean'){   /* clean = the old smooth route, tuned: soft joins between views, no floating bits, high resolution, smooth shading */
+    var org=CUR.layout==='sheet',CP=Object.assign({},P,{clean:true,res:Math.max(P.res,org?110:100),osm:Math.max(P.osm,4),rel:Math.max(P.rel,18),sm:Math.max(P.sm,1),ang:Math.max(P.ang,60)});
+    try{return buildSmooth(S,CP)}catch(e){console.error(e);var r2=buildSmooth(S,Object.assign({},CP,{res:Math.min(CP.res,70)}));r2.gridNote='out of memory: detail lowered to 70';return r2}
+  }
   if(P.method==='smooth')return buildSmooth(S,P);
   var r=null;
   try{r=buildVox(S,P)}catch(e){console.error(e)}
@@ -1694,7 +1854,7 @@ function run(an){
     for(var i=0;i<5;i++)if(!edited[i])$('c'+i).value=hex(M.avg[i]);
     if(M.orient){$('flip').checked=M.orient.flip;$('swap').checked=M.orient.swap;flipManual=true}
     showModel();$('dl').disabled=false;showReport();setTimeout(compare,40);
-    $('msg').textContent='Built one model from '+S.V.used+' of '+S.V.found+' views'+(M.mirrors?' (+ mirrors)':'')+(M.widthNote?' ['+M.widthNote+']':'')+(M.gridNote?' ['+M.gridNote+']':'')+', facing '+($('flip').checked?'left':'right')+' ('+M.tris.toLocaleString('en')+' triangles).'+(M.tris>450000?' Triangle count is high; lower the resolution if Blender gets slow.':'');
+    $('msg').textContent='Detected: '+(Core.SUBJECTS[S.subject]||{}).label+'. Built one model from '+S.V.used+' of '+S.V.found+' views'+(M.mirrors?' (+ mirrors)':'')+(M.widthNote?' ['+M.widthNote+']':'')+(M.gridNote?' ['+M.gridNote+']':'')+', facing '+($('flip').checked?'left':'right')+' ('+M.tris.toLocaleString('en')+' triangles).'+(M.tris>450000?' Triangle count is high; lower the resolution if Blender gets slow.':'');
   }catch(e){console.error(e);$('msg').textContent='Build failed. Try a lower resolution.'}},30);
 }
 function later(an){clearTimeout(tm);tm=setTimeout(function(){run(an)},250)}
@@ -1791,7 +1951,7 @@ $('sym').addEventListener('change',function(){later(false)});
 ['res','ang','sm','osm','mir','wid','len','rel','mirsz','vox'].forEach(function(k){$(k).addEventListener('input',function(){vals();later(false)})});
 $('mirs').addEventListener('change',function(){later(false)});$('topflip').addEventListener('change',function(){later(false)});
 $('flip').addEventListener('change',function(){flipManual=true;later(false)});
-$('swap').addEventListener('change',function(){later(false)});$('meth').addEventListener('change',function(){later(false)});
+$('swap').addEventListener('change',function(){later(false)});$('meth').addEventListener('change',function(){if($('meth').value==='clean'){var cp={res:110,ang:60,sm:1,osm:4,rel:18};for(var k in cp)$(k).value=cp[k]}later(false)});
 ['paint'].forEach(function(k){$(k).addEventListener('change',setPaint)});
 [0,1,2,3,4].forEach(function(i){$('c'+i).addEventListener('input',function(){edited[i]=true;setPaint()})});
 $('wire').addEventListener('change',function(){if(meshObj)(Array.isArray(meshObj.material)?meshObj.material:[meshObj.material]).forEach(function(m){m.wireframe=$('wire').checked})});
